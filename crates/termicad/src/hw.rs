@@ -105,6 +105,9 @@ pub fn ec_supported(allow_unknown: &Path) -> bool {
 }
 
 fn ec_write(addr: u64, values: &[u32]) -> Result<(), String> {
+    if !Path::new(EC_IO).exists() && kernel_locked_down() {
+        return Err("Secure Boot is on: the kernel blocks EC writes, so the fan curve was not written (see README)".into());
+    }
     let bytes: Vec<u8> = values.iter().map(|&v| v as u8).collect();
     let mut f = fs::OpenOptions::new().write(true).open(EC_IO).map_err(|e| format!("EC: {e}"))?;
     f.seek(SeekFrom::Start(addr)).and_then(|_| f.write_all(&bytes)).map_err(|e| format!("EC: {e}"))
@@ -112,8 +115,21 @@ fn ec_write(addr: u64, values: &[u32]) -> Result<(), String> {
 
 // ------------------------------------------------------------------ aplicar
 
+/// Con Secure Boot el kernel entra en lockdown: rechaza módulos sin firma reconocida
+/// (msi_ec de DKMS) y no deja escribir en el EC.
+fn kernel_locked_down() -> bool {
+    read("/sys/kernel/security/lockdown").is_some_and(|s| !s.contains("[none]"))
+}
+
 fn apply_fans(p: &Profile, allow_unknown: &Path) -> Result<(), String> {
     ensure_ec();
+    if !Path::new(MSI).is_dir() {
+        return Err(if kernel_locked_down() {
+            "Secure Boot is on: the kernel rejected the msi_ec module and blocks EC writes (disable Secure Boot, see README)".into()
+        } else {
+            "msi_ec module not loaded (is it installed? see README)".into()
+        });
+    }
     if ec_supported(allow_unknown) {
         let curves = match p.fans.mode {
             FanMode::Advanced => p.fans.curves.clone(),

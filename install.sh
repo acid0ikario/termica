@@ -22,6 +22,7 @@ if [ -n "$missing" ]; then
 fi
 command -v nvidia-smi >/dev/null || echo "Warning: NVIDIA driver not found; GPU limits will not be applied."
 [ -d /sys/devices/platform/msi-ec ] || modprobe -n msi_ec 2>/dev/null || echo "Warning: msi_ec is unavailable; fan control will not work."
+grep -q "\[none\]" /sys/kernel/security/lockdown 2>/dev/null || [ ! -e /sys/kernel/security/lockdown ] || echo "Warning: Secure Boot is on (kernel lockdown); fan control will not work until you disable it."
 
 echo "→ Building (the first build takes a few minutes)"
 cargo build --release --locked
