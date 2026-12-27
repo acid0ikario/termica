@@ -22,7 +22,15 @@ if [ -n "$missing" ]; then
 fi
 command -v nvidia-smi >/dev/null || echo "Warning: NVIDIA driver not found; GPU limits will not be applied."
 [ -d /sys/devices/platform/msi-ec ] || modprobe -n msi_ec 2>/dev/null || echo "Warning: msi_ec is unavailable; fan control will not work."
-grep -q "\[none\]" /sys/kernel/security/lockdown 2>/dev/null || [ ! -e /sys/kernel/security/lockdown ] || echo "Warning: Secure Boot is on (kernel lockdown); fan control will not work until you disable it."
+
+# Con Secure Boot, el kernel solo carga msi_ec si la llave que lo firma (MOK) está registrada
+MOK=/var/lib/shim-signed/mok/MOK.der
+if mokutil --sb-state 2>/dev/null | grep -q "SecureBoot enabled" && [ -f "$MOK" ] &&
+    mokutil --test-key "$MOK" 2>/dev/null | grep -q "is not enrolled"; then
+    echo "Warning: Secure Boot is on and the key that signs msi_ec is not enrolled; fan control will not work."
+    echo "  1. Run: sudo mokutil --import $MOK   (it asks you to create a one-time password)"
+    echo "  2. Restart. On the blue screen choose: Enroll MOK → Continue → Yes → that password → Reboot"
+fi
 
 echo "→ Building (the first build takes a few minutes)"
 cargo build --release --locked

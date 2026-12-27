@@ -4,6 +4,7 @@ use std::fs;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use nvml_wrapper::Nvml;
 use nvml_wrapper::enum_wrappers::device::{Clock, TemperatureSensor};
@@ -13,6 +14,11 @@ use termica_core::{FanMode, GPU_CORE_MIN, GPU_MEM_MIN, Profile, factory_curves};
 
 pub const EC_IO: &str = "/sys/kernel/debug/ec/ec0/io";
 pub const MSI: &str = "/sys/devices/platform/msi-ec";
+/// Escritura directa al EC de msi_ec cargado con `debug=1`. A diferencia de ec_sys (debugfs), funciona
+/// con Secure Boot si la llave que firma el módulo está registrada.
+const EC_SET: &str = "/sys/devices/platform/msi-ec/debug/ec_set";
+/// Llave con la que DKMS firma los módulos en Ubuntu.
+const MOK_CERT: &str = "/var/lib/shim-signed/mok/MOK.der";
 pub const RAPL: &str = "/sys/class/powercap/intel-rapl:0";
 pub const GPU_PCI: &str = "/sys/bus/pci/devices/0000:01:00.0";
 pub const NO_TURBO: &str = "/sys/devices/system/cpu/intel_pstate/no_turbo";
@@ -89,13 +95,30 @@ pub fn cooler_boost_on() -> bool {
 
 // ------------------------------------------------------------------ EC
 
+fn modprobe(args: &[&str]) {
+    let _ = Command::new("modprobe").args(args).status();
+}
+
 fn ensure_ec() {
-    if !Path::new(EC_IO).exists() || read("/sys/module/ec_sys/parameters/write_support").as_deref() != Some("Y") {
-        let _ = Command::new("modprobe").args(["-r", "ec_sys"]).status();
-        let _ = Command::new("modprobe").args(["ec_sys", "write_support=1"]).status();
+    let msi_loaded = || Path::new(MSI).is_dir();
+    if kernel_locked_down() {
+        // ec_sys no puede escribir en lockdown: las curvas van por msi_ec en modo debug. Si ya estaba
+        // cargado sin ese modo se recarga, una sola vez: el msi_ec del kernel no lo tiene.
+        static RELOADED: AtomicBool = AtomicBool::new(false);
+        if !msi_loaded() {
+            modprobe(&["msi_ec", "debug=1"]);
+        } else if !Path::new(EC_SET).exists() && !RELOADED.swap(true, Ordering::Relaxed) {
+            modprobe(&["-r", "msi_ec"]);
+            modprobe(&["msi_ec", "debug=1"]);
+        }
+        return;
     }
-    if !Path::new(MSI).is_dir() {
-        let _ = Command::new("modprobe").arg("msi_ec").status();
+    if !Path::new(EC_IO).exists() || read("/sys/module/ec_sys/parameters/write_support").as_deref() != Some("Y") {
+        modprobe(&["-r", "ec_sys"]);
+        modprobe(&["ec_sys", "write_support=1"]);
+    }
+    if !msi_loaded() {
+        modprobe(&["msi_ec"]);
     }
 }
 
@@ -105,18 +128,26 @@ pub fn ec_supported(allow_unknown: &Path) -> bool {
 }
 
 fn ec_write(addr: u64, values: &[u32]) -> Result<(), String> {
-    if !Path::new(EC_IO).exists() && kernel_locked_down() {
-        return Err("Secure Boot is on: the kernel blocks EC writes, so the fan curve was not written (see README)".into());
+    if Path::new(EC_SET).exists() {
+        return ec_set_commands(addr, values).iter().try_for_each(|c| write(EC_SET, c));
+    }
+    if kernel_locked_down() {
+        return Err("Secure Boot is on and this msi_ec version cannot write the fan curve (see README)".into());
     }
     let bytes: Vec<u8> = values.iter().map(|&v| v as u8).collect();
     let mut f = fs::OpenOptions::new().write(true).open(EC_IO).map_err(|e| format!("EC: {e}"))?;
     f.seek(SeekFrom::Start(addr)).and_then(|_| f.write_all(&bytes)).map_err(|e| format!("EC: {e}"))
 }
 
+/// Órdenes para `ec_set`: un byte por escritura, con dirección y valor en hexadecimal (`6a=44`).
+fn ec_set_commands(addr: u64, values: &[u32]) -> Vec<String> {
+    values.iter().zip(addr..).map(|(&v, a)| format!("{a:02x}={:02x}", v as u8)).collect()
+}
+
 // ------------------------------------------------------------------ aplicar
 
-/// Con Secure Boot el kernel entra en lockdown: rechaza módulos sin firma reconocida
-/// (msi_ec de DKMS) y no deja escribir en el EC.
+/// Con Secure Boot el kernel entra en lockdown: rechaza módulos firmados con una llave no registrada
+/// (msi_ec de DKMS) y no deja escribir en el EC con ec_sys.
 fn kernel_locked_down() -> bool {
     read("/sys/kernel/security/lockdown").is_some_and(|s| !s.contains("[none]"))
 }
@@ -125,7 +156,9 @@ fn apply_fans(p: &Profile, allow_unknown: &Path) -> Result<(), String> {
     ensure_ec();
     if !Path::new(MSI).is_dir() {
         return Err(if kernel_locked_down() {
-            "Secure Boot is on: the kernel rejected the msi_ec module and blocks EC writes (disable Secure Boot, see README)".into()
+            format!(
+                "Secure Boot rejected the msi_ec module. Run “sudo mokutil --import {MOK_CERT}”, restart and choose Enroll MOK (see README)"
+            )
         } else {
             "msi_ec module not loaded (is it installed? see README)".into()
         });
@@ -318,4 +351,17 @@ fn nvidia_status_direct() -> Option<Map<String, Value>> {
         put("vram_total", json!(mem.total / 1_048_576));
     }
     Some(m)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ec_set_uses_one_hex_command_per_byte() {
+        assert_eq!(ec_set_commands(EC_CPU.0, &[68, 76, 80]), ["6a=44", "6b=4c", "6c=50"]);
+        assert_eq!(ec_set_commands(EC_GPU.1, &[0, 120]), ["8a=00", "8b=78"]);
+        // msi_ec rechaza cualquier orden de más de 6 caracteres
+        assert!(ec_set_commands(EC_CPU.1, &[0, 30, 45, 60, 80, 100, 120]).iter().all(|c| c.len() == 5));
+    }
 }

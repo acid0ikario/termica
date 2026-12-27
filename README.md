@@ -72,7 +72,7 @@ Tested on:
 - Ubuntu with GNOME Shell 51 (the version declared by the extension).
 - Proprietary NVIDIA driver (`nvidia-smi`).
 - `msi_ec` and `ec_sys` kernel modules. The service loads them automatically, with `write_support=1` for `ec_sys`.
-- **Secure Boot disabled**, or a kernel without lockdown: lockdown prevents EC writes.
+- With **Secure Boot** enabled, the key that signs `msi_ec` must be enrolled. See [Secure Boot](#secure-boot).
 - Build dependencies:
 
 ```sh
@@ -86,6 +86,23 @@ If `msi_ec` does not recognize your firmware, you may need to force a compatible
 ```sh
 echo 'options msi_ec firmware=15B1EMS1.103' | sudo tee /etc/modprobe.d/msi_ec.conf
 ```
+
+### Secure Boot
+
+GPU and CPU limits work with Secure Boot enabled. Fan control needs one extra step, because the kernel only
+loads `msi_ec` if its signing key is enrolled in the firmware. Ubuntu signs DKMS modules with a key created
+on your computer, so you only need to enroll it once:
+
+1. Run `sudo mokutil --import /var/lib/shim-signed/mok/MOK.der` and create a one-time password.
+2. Restart. On the blue *MOK management* screen choose **Enroll MOK → Continue → Yes**, type that password
+   and choose **Reboot**. The screen uses a US keyboard layout, so a password with only digits is easiest.
+3. Check it with `mokutil --test-key /var/lib/shim-signed/mok/MOK.der`; it should say *is already enrolled*.
+
+If the blue screen does not appear or you skipped it, repeat from step 1.
+
+This requires the DKMS version of [`msi_ec`](https://github.com/BeardOverflow/msi-ec). With Secure Boot the
+kernel blocks EC writes through `ec_sys`, so the service loads `msi_ec` with `debug=1` and writes the fan
+curve through it. This lets root write to the EC even though Secure Boot is on.
 
 ## Installation
 
